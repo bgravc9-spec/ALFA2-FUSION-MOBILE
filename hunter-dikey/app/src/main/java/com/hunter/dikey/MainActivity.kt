@@ -8,29 +8,45 @@ import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.Toast
-import kotlin.math.roundToInt
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 
 /**
- * Game gets a landscape-sized CSS/WebView viewport while the actual Android
- * Activity remains portrait. Touches are mapped through the View transform.
- * Stretch mode fills the entire screen (may distort artwork).
- * Fit mode preserves aspect ratio (letterboxing).
+ * Hunter Dikey 1.4 — the phone stays in portrait, and the game is shown in one of these modes:
+ *
+ *  MODE_PORTRAIT  : The game gets the real portrait screen (no distortion). The game is told
+ *                   "you are in landscape" and the "rotate your phone" screen is hidden.
+ *                   If the game supports portrait layout, this is real portrait play.
+ *  MODE_FIT       : The game sees a landscape screen and is drawn at the top of the screen
+ *                   without distortion (small, but the aspect ratio stays correct).
+ *  MODE_ROTATE    : The game sees a landscape screen and the image is rotated 90° to fill
+ *                   the screen. The phone stays locked in portrait, but you read the game sideways.
+ *  MODE_STRETCH   : Old 1.3 behavior (landscape image stretched to fill portrait; distorted).
+ *
+ * Android maps touches through the View transform in every mode.
  */
 class MainActivity : Activity() {
+    companion object {
+        const val MODE_PORTRAIT = 0
+        const val MODE_FIT = 1
+        const val MODE_ROTATE = 2
+        const val MODE_STRETCH = 3
+        const val DEFAULT_URL = "https://play.alfa2.org/"
+    }
+
     private lateinit var browser: WebView
     private lateinit var root: FrameLayout
-    private var fill = true
+    private var mode = MODE_PORTRAIT
+
+    private val prefs by lazy { getSharedPreferences("hunter", MODE_PRIVATE) }
 
     @Suppress("DEPRECATION")
     private fun fullScreen() {
@@ -46,28 +62,159 @@ class MainActivity : Activity() {
         val w = root.width
         val h = root.height
         if (w < 1 || h < 1) return
-        // Always report a wide viewport to the game, even though the device stays portrait.
-        val virtualW = maxOf(w, h)
-        val virtualH = minOf(w, h)
-        val lp = FrameLayout.LayoutParams(virtualW, virtualH, Gravity.TOP or Gravity.LEFT)
-        browser.layoutParams = lp
+
         browser.pivotX = 0f
         browser.pivotY = 0f
-        val sx = w.toFloat() / virtualW
-        val sy = h.toFloat() / virtualH
-        val scale = minOf(sx, sy)
-        browser.scaleX = if (fill) sx else scale
-        browser.scaleY = if (fill) sy else scale
-        browser.translationX = if (fill) 0f else (w - virtualW * scale) / 2f
-        browser.translationY = if (fill) 0f else (h - virtualH * scale) / 2f
+        browser.rotation = 0f
+        browser.scaleX = 1f
+        browser.scaleY = 1f
+        browser.translationX = 0f
+        browser.translationY = 0f
+
+        if (mode == MODE_PORTRAIT) {
+            browser.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.LEFT)
+            return
+        }
+
+        // Landscape-sized virtual screen for the game.
+        val virtualW = maxOf(w, h)
+        val virtualH = minOf(w, h)
+        browser.layoutParams = FrameLayout.LayoutParams(virtualW, virtualH, Gravity.TOP or Gravity.LEFT)
+
+        when (mode) {
+            MODE_ROTATE -> {
+                // 90° rotation around (0,0), then shift right: fills a portrait screen exactly.
+                browser.rotation = 90f
+                browser.translationX = w.toFloat()
+            }
+            MODE_FIT -> {
+                val scale = minOf(w.toFloat() / virtualW, h.toFloat() / virtualH)
+                browser.scaleX = scale
+                browser.scaleY = scale
+                browser.translationX = (w - virtualW * scale) / 2f
+                // Push it toward the top so it is easy to reach with your thumb; the empty area stays at the bottom.
+                browser.translationY = ((h - virtualH * scale) * 0.25f)
+            }
+            else -> { // MODE_STRETCH
+                browser.scaleX = w.toFloat() / virtualW
+                browser.scaleY = h.toFloat() / virtualH
+            }
+        }
+    }
+
+    private fun shimScript(): String {
+        val fakeScreen = if (mode == MODE_PORTRAIT) "false" else "true"
+        return """
+            (function () {
+              if (window.__hunterPortraitPatch) return;
+              window.__hunterPortraitPatch = true;
+              var FAKE_SCREEN = $fakeScreen;
+              var orientation = {
+                type: 'landscape-primary', angle: 90, onchange: null,
+                lock: function(){ return Promise.resolve(); },
+                unlock: function(){},
+                addEventListener: function(){},
+                removeEventListener: function(){},
+                dispatchEvent: function(){ return true; }
+              };
+              function override(obj, key, getter) {
+                try { Object.defineProperty(obj, key, {configurable:true, get:getter}); } catch(e){}
+              }
+              override(screen, 'orientation', function(){ return orientation; });
+              override(window, 'orientation', function(){ return 90; });
+              if (FAKE_SCREEN) {
+                var longSide = Math.max(screen.width, screen.height);
+                var shortSide = Math.min(screen.width, screen.height);
+                override(screen, 'width', function(){ return longSide; });
+                override(screen, 'height', function(){ return shortSide; });
+                override(screen, 'availWidth', function(){ return longSide; });
+                override(screen, 'availHeight', function(){ return shortSide; });
+              }
+              try {
+                var realMatch = window.matchMedia.bind(window);
+                window.matchMedia = function(query) {
+                  var q = String(query);
+                  var portrait = /orientation\s*:\s*portrait/i.test(q);
+                  var landscape = /orientation\s*:\s*landscape/i.test(q);
+                  if (!portrait && !landscape) return realMatch(query);
+                  var target = realMatch(query);
+                  return new Proxy(target, {get: function(obj, key) {
+                    if (key === 'matches') return landscape;
+                    if (key === 'addListener' || key === 'removeListener' ||
+                        key === 'addEventListener' || key === 'removeEventListener')
+                      return function(){};
+                    var v = obj[key];
+                    return typeof v === 'function' ? v.bind(obj) : v;
+                  }});
+                };
+              } catch(e) {}
+
+              // Hide the "rotate your phone" warning (any wording, Turkish or English).
+              var marker = /(yan\s*[çc]evir|[çc]evirin|d[öo]nd[üu]r|yatay\s*(moda|konuma|ekran|tut|kullan)|landscape|rotate|sideways|turn\s+(your\s+)?(phone|device))/i;
+              function hideOverlay(el) {
+                el.style.setProperty('display', 'none', 'important');
+                el.style.setProperty('visibility', 'hidden', 'important');
+                el.style.setProperty('pointer-events', 'none', 'important');
+                el.setAttribute('data-hunter-hidden', '1');
+              }
+              function isBig(el) {
+                var css = getComputedStyle(el);
+                var box = el.getBoundingClientRect();
+                var positioned = css.position === 'fixed' || css.position === 'absolute' || Number(css.zIndex) >= 9;
+                return positioned && box.width >= innerWidth * 0.6 && box.height >= innerHeight * 0.5;
+              }
+              function scanRoot(rootNode) {
+                if (!rootNode) return;
+                var walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT);
+                var hits = [];
+                while (walker.nextNode()) {
+                  var n = walker.currentNode;
+                  var v = (n.nodeValue || '').trim();
+                  if (v && v.length < 200 && marker.test(v)) hits.push(n);
+                }
+                hits.forEach(function(n) {
+                  var el = n.parentElement, target = null;
+                  for (var d = 0; d < 8 && el && el !== document.body && el !== document.documentElement; d++) {
+                    if (isBig(el)) {
+                      // Never hide the game itself: the real warning screen has little text and no large canvas/iframe.
+                      var text = (el.textContent || '').length;
+                      var hasGame = Array.prototype.some.call(el.querySelectorAll('canvas,iframe,video'), function(c) {
+                        var b = c.getBoundingClientRect(); return b.width * b.height > innerWidth * innerHeight * 0.3;
+                      });
+                      if (text < 400 && !hasGame) target = el;
+                      break;
+                    }
+                    el = el.parentElement;
+                  }
+                  if (target && !target.hasAttribute('data-hunter-hidden')) hideOverlay(target);
+                });
+                var all = rootNode.querySelectorAll ? rootNode.querySelectorAll('*') : [];
+                for (var i = 0; i < all.length; i++) if (all[i].shadowRoot) scanRoot(all[i].shadowRoot);
+              }
+              var busy = false;
+              function schedule() {
+                if (busy) return;
+                busy = true;
+                setTimeout(function(){ busy = false; try { scanRoot(document.body); } catch(e){} }, 120);
+              }
+              try {
+                new MutationObserver(schedule).observe(document, {subtree:true, childList:true, characterData:true, attributes:true, attributeFilter:['style','class']});
+              } catch(e) {}
+              document.addEventListener('DOMContentLoaded', schedule);
+              window.addEventListener('load', function(){ schedule(); try { window.dispatchEvent(new Event('resize')); } catch(e){} });
+              setInterval(schedule, 1000);
+              schedule();
+            })();
+        """.trimIndent()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         fullScreen()
-        fill = getSharedPreferences("hunter", MODE_PRIVATE).getBoolean("fill", true)
+        mode = prefs.getInt("mode", MODE_PORTRAIT)
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val shim = shimScript()
         browser = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
             settings.apply {
@@ -86,149 +233,65 @@ class MainActivity : Activity() {
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String) {
-                    // Some games look at screen.orientation instead of viewport dimensions.
-                    // A property override is best-effort; websites can ignore it.
-                    val js = """
-                        (function() {
-                          try {
-                            Object.defineProperty(screen, 'orientation', {
-                              configurable:true,
-                              get:function(){return {type:'landscape-primary',angle:90,
-                                lock:function(){return Promise.resolve();},
-                                unlock:function(){},
-                                addEventListener:function(){},
-                                removeEventListener:function(){}};}
-                            });
-                          } catch(e) {}
-                          try { window.dispatchEvent(new Event('resize')); } catch(e) {}
-                        })();
-                    """.trimIndent()
-                    view.evaluateJavascript(js, null)
+                    // If this WebView cannot run scripts at document start, inject them when the page finishes loading.
+                    view.evaluateJavascript(shim, null)
+                    view.evaluateJavascript("try{window.dispatchEvent(new Event('resize'))}catch(e){}", null)
                 }
             }
         }
-        // The game's rotate-phone prompt is a DOM overlay in some versions.
-        // Set landscape values before scripts, and remove only that blocking overlay.
-        val landscapeShim = """
-            (function () {
-              if (window.__hunterPortraitPatch) return;
-              window.__hunterPortraitPatch = true;
-              const longSide = Math.max(screen.width, screen.height);
-              const shortSide = Math.min(screen.width, screen.height);
-              const orientation = {
-                type: 'landscape-primary', angle: 90,
-                lock: function(){ return Promise.resolve(); },
-                unlock: function(){},
-                addEventListener: function(){},
-                removeEventListener: function(){}
-              };
-              const override = (obj, key, getter) => {
-                try { Object.defineProperty(obj, key, {configurable:true, get:getter}); } catch(e){}
-              };
-              override(screen, 'orientation', () => orientation);
-              override(screen, 'width', () => longSide);
-              override(screen, 'height', () => shortSide);
-              override(window, 'orientation', () => 90);
-              const realMatch = window.matchMedia.bind(window);
-              window.matchMedia = function(query) {
-                const portrait = /orientation\s*:\s*portrait/i.test(query);
-                const landscape = /orientation\s*:\s*landscape/i.test(query);
-                if (!portrait && !landscape) return realMatch(query);
-                const target = realMatch(query);
-                return new Proxy(target, {get(obj, key) {
-                  if (key === 'matches') return landscape;
-                  if (key === 'addListener' || key === 'removeListener' ||
-                      key === 'addEventListener' || key === 'removeEventListener')
-                    return function(){};
-                  const v = obj[key];
-                  return typeof v === 'function' ? v.bind(obj) : v;
-                }});
-              };
-              const marker = /(?:lütfen\s+)?telefonunuzu\s+yan\s+çevirin|rotate\s+(?:your\s+)?(?:phone|device)|turn\s+(?:your\s+)?(?:phone|device)\s+sideways/i;
-              let busy = false;
-              function scan(doc) {
-                const root = doc.body;
-                if (!root) return;
-                const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-                const nodes = [];
-                while (walker.nextNode()) {
-                  const node = walker.currentNode;
-                  const value = (node.nodeValue || '').trim();
-                  if (value && value.length < 180 && marker.test(value)) nodes.push(node);
-                }
-                nodes.forEach(node => {
-                  let child = node.parentElement;
-                  if (!child) return;
-                  let candidate = child;
-                  for (let depth = 0; depth < 7 && candidate && candidate !== root; depth++) {
-                    const css = getComputedStyle(candidate);
-                    const box = candidate.getBoundingClientRect();
-                    const isOverlay = (css.position === 'fixed' || css.position === 'absolute' ||
-                        Number(css.zIndex) >= 9) &&
-                        box.width >= innerWidth * 0.65 &&
-                        box.height >= innerHeight * 0.65;
-                    if (isOverlay) { child = candidate; break; }
-                    candidate = candidate.parentElement;
-                  }
-                  if (child !== root && child !== doc.documentElement) {
-                    child.style.setProperty('display', 'none', 'important');
-                    child.style.setProperty('pointer-events', 'none', 'important');
-                  }
-                });
-                for (const el of root.querySelectorAll('*')) {
-                  if (el.shadowRoot) scan({body:el.shadowRoot, createTreeWalker: doc.createTreeWalker.bind(doc),
-                    documentElement: doc.documentElement});
-                }
-              }
-              function schedule() {
-                if (busy) return;
-                busy = true;
-                setTimeout(() => { busy = false; try { scan(document); } catch(e){} }, 100);
-              }
-              new MutationObserver(schedule).observe(document, {subtree:true, childList:true, characterData:true});
-              document.addEventListener('DOMContentLoaded', schedule);
-              window.addEventListener('load', schedule);
-              setInterval(schedule, 1200);
-              schedule();
-            })();
-        """.trimIndent()
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(browser, landscapeShim, setOf("*"))
+            WebViewCompat.addDocumentStartJavaScript(browser, shim, setOf("*"))
         }
         root.addView(browser, FrameLayout.LayoutParams(1, 1))
         setContentView(root)
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> reflow() }
         root.post { reflow() }
-        val prefs = getSharedPreferences("hunter", MODE_PRIVATE)
-        browser.loadUrl(prefs.getString("url", "https://play.alfa2.org/") ?: "https://play.alfa2.org/")
+
+        if (!prefs.getBoolean("mode_chosen_v14", false)) {
+            root.post { chooseMode(firstRun = true) }
+        }
+        browser.loadUrl(prefs.getString("url", DEFAULT_URL) ?: DEFAULT_URL)
+    }
+
+    private fun chooseMode(firstRun: Boolean = false) {
+        val names = arrayOf(
+            "Gerçek dikey (oyun dikey ekrana yerleşir)",
+            "Yatay oyun üstte, oran korunur (küçük)",
+            "Döndürülmüş tam ekran (büyük, yan okunur)",
+            "Esnetilmiş (eski 1.3, görüntü bozuk)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Görüntü modu")
+            .setSingleChoiceItems(names, mode) { dialog, which ->
+                dialog.dismiss()
+                prefs.edit().putInt("mode", which).putBoolean("mode_chosen_v14", true).apply()
+                if (which != mode) recreate()
+            }
+            .setOnCancelListener { if (firstRun) prefs.edit().putBoolean("mode_chosen_v14", true).apply() }
+            .show()
     }
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        val names = arrayOf("Oyuna dön", "Tam ekran doldur (büyük)", "Oranı koru (küçük)", "Sayfayı yenile", "Oyun adresini değiştir", "Çıkış")
-        AlertDialog.Builder(this).setTitle("Hunter Dikey 1.3").setItems(names) { dialog, which ->
+        val names = arrayOf("Oyuna dön", "Görüntü modunu değiştir", "Sayfayı yenile", "Oyun adresini değiştir", "Çıkış")
+        AlertDialog.Builder(this).setTitle("Hunter Dikey 1.4").setItems(names) { dialog, which ->
             when (which) {
                 0 -> dialog.dismiss()
-                1, 2 -> {
-                    fill = which == 1
-                    getSharedPreferences("hunter", MODE_PRIVATE).edit().putBoolean("fill", fill).apply()
-                    reflow()
-                    browser.reload()
-                }
-                3 -> browser.reload()
-                4 -> {
+                1 -> chooseMode()
+                2 -> browser.reload()
+                3 -> {
                     val input = EditText(this)
-                    input.setText(browser.url ?: "https://play.alfa2.org/")
+                    input.setText(browser.url ?: DEFAULT_URL)
                     AlertDialog.Builder(this).setTitle("Oyun adresi").setView(input)
                         .setPositiveButton("Aç") { _, _ ->
                             val url = input.text.toString().trim()
                             if (url.startsWith("https://")) {
-                                getSharedPreferences("hunter", MODE_PRIVATE).edit().putString("url", url).apply()
+                                prefs.edit().putString("url", url).apply()
                                 browser.loadUrl(url)
                             } else Toast.makeText(this, "HTTPS adresi gir", Toast.LENGTH_LONG).show()
                         }.setNegativeButton("İptal", null).show()
                 }
-                5 -> finish()
+                4 -> finish()
             }
         }.show()
     }
