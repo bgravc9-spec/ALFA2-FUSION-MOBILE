@@ -132,6 +132,7 @@ class MainActivity : Activity() {
               }
               try {
                 var realMatch = window.matchMedia.bind(window);
+                window.__realMatch = realMatch;
                 window.matchMedia = function(query) {
                   var q = String(query);
                   var portrait = /orientation\s*:\s*portrait/i.test(q);
@@ -191,11 +192,107 @@ class MainActivity : Activity() {
                 var all = rootNode.querySelectorAll ? rootNode.querySelectorAll('*') : [];
                 for (var i = 0; i < all.length; i++) if (all[i].shadowRoot) scanRoot(all[i].shadowRoot);
               }
+
+              // 1) CSS @media (orientation: portrait) rules: the browser applies these by real screen shape,
+              //    so JS cannot fake them. Rewrite the rules so the game always gets landscape CSS.
+              var PORT = /\(\s*orientation\s*:\s*portrait\s*\)/gi;
+              var LAND = /\(\s*orientation\s*:\s*landscape\s*\)/gi;
+              function fixMediaText(t) {
+                return String(t).replace(PORT, '(max-width: 0px)').replace(LAND, '(min-width: 0px)');
+              }
+              function fixRules(rules) {
+                if (!rules) return;
+                for (var i = 0; i < rules.length; i++) {
+                  var r = rules[i];
+                  try {
+                    if (r.media && r.media.mediaText && /orientation/i.test(r.media.mediaText)) {
+                      var nt = fixMediaText(r.media.mediaText);
+                      if (nt !== r.media.mediaText) r.media.mediaText = nt;
+                    }
+                    if (r.cssRules) fixRules(r.cssRules);
+                  } catch(e) {}
+                }
+              }
+              var fetched = {};
+              function fixSheets() {
+                var els = document.querySelectorAll('link[rel~="stylesheet"][media], style[media]');
+                for (var k = 0; k < els.length; k++) {
+                  var m = els[k].getAttribute('media');
+                  if (m && /orientation/i.test(m)) els[k].setAttribute('media', fixMediaText(m));
+                }
+                var sheets = document.styleSheets;
+                for (var i = 0; i < sheets.length; i++) {
+                  var sh = sheets[i], rules = null;
+                  try { rules = sh.cssRules; } catch(e) { rules = null; }
+                  if (rules) { fixRules(rules); continue; }
+                  // Stylesheet from another site: download it, fix it, and use the fixed copy.
+                  var href = sh.href;
+                  if (!href || fetched[href]) continue;
+                  fetched[href] = true;
+                  (function(sheet, url) {
+                    fetch(url).then(function(r){ return r.text(); }).then(function(css) {
+                      if (!/orientation/i.test(css)) return;
+                      var st = document.createElement('style');
+                      st.textContent = fixMediaText(css);
+                      (document.head || document.documentElement).appendChild(st);
+                      try { sheet.disabled = true; } catch(e) {}
+                    }).catch(function(){});
+                  })(sh, href);
+                }
+              }
+
+              // 2) The text may come from CSS (::before/::after content) instead of the page text.
+              function pseudoText(el) {
+                var out = '';
+                try {
+                  ['::before', '::after'].forEach(function(p) {
+                    var c = getComputedStyle(el, p).content;
+                    if (c && c !== 'none' && c !== 'normal') out += ' ' + c;
+                  });
+                } catch(e) {}
+                return out;
+              }
+              function scanPseudo() {
+                var all = document.body ? document.body.querySelectorAll('*') : [];
+                for (var i = 0; i < all.length; i++) {
+                  var el = all[i];
+                  if (el.hasAttribute('data-hunter-hidden')) continue;
+                  var pt = pseudoText(el);
+                  if (!pt || !marker.test(pt)) continue;
+                  var cur = el, target = null;
+                  for (var d = 0; d < 8 && cur && cur !== document.body && cur !== document.documentElement; d++) {
+                    if (isBig(cur)) { target = cur; break; }
+                    cur = cur.parentElement;
+                  }
+                  hideOverlay(target || el);
+                }
+              }
+
+              // Diagnostic report for the menu: what is in the middle of the screen?
+              window.__hunterReport = function() {
+                var lines = ['inner ' + innerWidth + 'x' + innerHeight,
+                  'portraitCSS ' + (function(){ try { return window.__realMatch('(orientation: portrait)').matches; } catch(e) { return '?'; } })(),
+                  'iframes ' + document.querySelectorAll('iframe').length,
+                  'canvas ' + document.querySelectorAll('canvas').length];
+                var pts = [[0.5, 0.58], [0.5, 0.45], [0.5, 0.7]];
+                pts.forEach(function(p) {
+                  var list = document.elementsFromPoint(innerWidth * p[0], innerHeight * p[1]).slice(0, 5);
+                  lines.push('--- ' + p.join(','));
+                  list.forEach(function(el) {
+                    var cs = getComputedStyle(el), b = el.getBoundingClientRect();
+                    lines.push(el.tagName + (el.id ? '#' + el.id : '') +
+                      (typeof el.className === 'string' && el.className ? '.' + el.className.trim().split(/\s+/).slice(0,3).join('.') : '') +
+                      ' ' + cs.position + ' z' + cs.zIndex + ' ' + Math.round(b.width) + 'x' + Math.round(b.height) +
+                      ' "' + ((el.innerText || '').trim().slice(0, 40)) + '"' + pseudoText(el).slice(0, 40));
+                  });
+                });
+                return lines.join('\n');
+              };
               var busy = false;
               function schedule() {
                 if (busy) return;
                 busy = true;
-                setTimeout(function(){ busy = false; try { scanRoot(document.body); } catch(e){} }, 120);
+                setTimeout(function(){ busy = false; try { fixSheets(); } catch(e){} try { scanRoot(document.body); } catch(e){} try { scanPseudo(); } catch(e){} }, 120);
               }
               try {
                 new MutationObserver(schedule).observe(document, {subtree:true, childList:true, characterData:true, attributes:true, attributeFilter:['style','class']});
@@ -273,8 +370,8 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        val names = arrayOf("Oyuna dön", "Görüntü modunu değiştir", "Sayfayı yenile", "Oyun adresini değiştir", "Çıkış")
-        AlertDialog.Builder(this).setTitle("Hunter Dikey 1.4").setItems(names) { dialog, which ->
+        val names = arrayOf("Oyuna dön", "Görüntü modunu değiştir", "Sayfayı yenile", "Oyun adresini değiştir", "Tanı bilgisi (ekran görüntüsü at)", "Çıkış")
+        AlertDialog.Builder(this).setTitle("Hunter Dikey 1.5").setItems(names) { dialog, which ->
             when (which) {
                 0 -> dialog.dismiss()
                 1 -> chooseMode()
@@ -291,9 +388,18 @@ class MainActivity : Activity() {
                             } else Toast.makeText(this, "HTTPS adresi gir", Toast.LENGTH_LONG).show()
                         }.setNegativeButton("İptal", null).show()
                 }
-                4 -> finish()
+                4 -> showReport()
+                5 -> finish()
             }
         }.show()
+    }
+
+    private fun showReport() {
+        browser.evaluateJavascript("(function(){try{return window.__hunterReport()}catch(e){return 'hata: '+e}})()") { raw ->
+            val text = try { org.json.JSONTokener(raw).nextValue().toString() } catch (e: Exception) { raw ?: "" }
+            AlertDialog.Builder(this).setTitle("Tanı bilgisi").setMessage(text)
+                .setPositiveButton("Tamam", null).show()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
