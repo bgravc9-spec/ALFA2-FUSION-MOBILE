@@ -129,11 +129,11 @@ class MainActivity : Activity() {
               override(window, 'orientation', () => 90);
               const oldMatch = window.matchMedia.bind(window);
               window.matchMedia = function(q) {
-                if (/orientation\\s*:\\s*portrait/i.test(q)) {
+                if (/orientation\s*:\s*portrait/i.test(q)) {
                   return {matches:false, media:q, addListener:function(){},removeListener:function(){},
                     addEventListener:function(){},removeEventListener:function(){}};
                 }
-                if (/orientation\\s*:\\s*landscape/i.test(q)) {
+                if (/orientation\s*:\s*landscape/i.test(q)) {
                   return {matches:true, media:q, addListener:function(){},removeListener:function(){},
                     addEventListener:function(){},removeEventListener:function(){}};
                 }
