@@ -26,5 +26,5 @@ jobs:
         run: cd hunter-dikey && gradle :app:assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
         with:
-          name: Hunter-Dikey-v1.5-APK
+          name: Hunter-Dikey-v1.6-APK
           path: hunter-dikey/app/build/outputs/apk/debug/*.apk

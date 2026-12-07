@@ -45,6 +45,7 @@ class MainActivity : Activity() {
     private lateinit var browser: WebView
     private lateinit var root: FrameLayout
     private var mode = MODE_PORTRAIT
+    private var zoom = 0.85f
 
     private val prefs by lazy { getSharedPreferences("hunter", MODE_PRIVATE) }
 
@@ -72,7 +73,13 @@ class MainActivity : Activity() {
         browser.translationY = 0f
 
         if (mode == MODE_PORTRAIT) {
-            browser.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.TOP or Gravity.LEFT)
+            // Give the game a slightly wider screen and shrink it uniformly (no distortion),
+            // so windows like the inventory are not cut off at the edges.
+            val z = zoom.coerceIn(0.5f, 1f)
+            browser.layoutParams = FrameLayout.LayoutParams(
+                (w / z).toInt(), (h / z).toInt(), Gravity.TOP or Gravity.LEFT)
+            browser.scaleX = z
+            browser.scaleY = z
             return
         }
 
@@ -310,6 +317,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         fullScreen()
         mode = prefs.getInt("mode", MODE_PORTRAIT)
+        zoom = prefs.getFloat("zoom", 0.85f)
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val shim = shimScript()
         browser = WebView(this).apply {
@@ -370,13 +378,14 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        val names = arrayOf("Oyuna dön", "Görüntü modunu değiştir", "Sayfayı yenile", "Oyun adresini değiştir", "Tanı bilgisi (ekran görüntüsü at)", "Çıkış")
-        AlertDialog.Builder(this).setTitle("Hunter Dikey 1.5").setItems(names) { dialog, which ->
+        val names = arrayOf("Oyuna dön", "Görüntü modunu değiştir", "Ekran ölçeği (sığmıyorsa küçült)", "Sayfayı yenile", "Oyun adresini değiştir", "Tanı bilgisi (ekran görüntüsü at)", "Çıkış")
+        AlertDialog.Builder(this).setTitle("Hunter Dikey 1.6").setItems(names) { dialog, which ->
             when (which) {
                 0 -> dialog.dismiss()
                 1 -> chooseMode()
-                2 -> browser.reload()
-                3 -> {
+                2 -> chooseZoom()
+                3 -> browser.reload()
+                4 -> {
                     val input = EditText(this)
                     input.setText(browser.url ?: DEFAULT_URL)
                     AlertDialog.Builder(this).setTitle("Oyun adresi").setView(input)
@@ -388,10 +397,29 @@ class MainActivity : Activity() {
                             } else Toast.makeText(this, "HTTPS adresi gir", Toast.LENGTH_LONG).show()
                         }.setNegativeButton("İptal", null).show()
                 }
-                4 -> showReport()
-                5 -> finish()
+                5 -> showReport()
+                6 -> finish()
             }
         }.show()
+    }
+
+    private fun chooseZoom() {
+        val values = floatArrayOf(1f, 0.9f, 0.85f, 0.8f, 0.75f, 0.7f)
+        val names = arrayOf("%100 (en büyük)", "%90", "%85", "%80", "%75", "%70 (en küçük)")
+        var current = values.indexOfFirst { kotlin.math.abs(it - zoom) < 0.01f }
+        if (current < 0) current = 2
+        AlertDialog.Builder(this)
+            .setTitle("Ekran ölçeği (Gerçek dikey mod)")
+            .setSingleChoiceItems(names, current) { dialog, which ->
+                dialog.dismiss()
+                zoom = values[which]
+                prefs.edit().putFloat("zoom", zoom).apply()
+                reflow()
+                browser.postDelayed({
+                    browser.evaluateJavascript("try{window.dispatchEvent(new Event('resize'))}catch(e){}", null)
+                }, 300)
+            }
+            .show()
     }
 
     private fun showReport() {
