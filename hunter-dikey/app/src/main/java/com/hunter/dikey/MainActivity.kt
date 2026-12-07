@@ -131,8 +131,8 @@ class MainActivity : Activity() {
               override(window, 'orientation', () => 90);
               const realMatch = window.matchMedia.bind(window);
               window.matchMedia = function(query) {
-                const portrait = /orientation\\s*:\\s*portrait/i.test(query);
-                const landscape = /orientation\\s*:\\s*landscape/i.test(query);
+                const portrait = /orientation\s*:\s*portrait/i.test(query);
+                const landscape = /orientation\s*:\s*landscape/i.test(query);
                 if (!portrait && !landscape) return realMatch(query);
                 const target = realMatch(query);
                 return new Proxy(target, {get(obj, key) {
@@ -144,7 +144,7 @@ class MainActivity : Activity() {
                   return typeof v === 'function' ? v.bind(obj) : v;
                 }});
               };
-              const marker = /(?:lütfen\\s+)?telefonunuzu\\s+yan\\s+çevirin|rotate\\s+(?:your\\s+)?(?:phone|device)|turn\\s+(?:your\\s+)?(?:phone|device)\\s+sideways/i;
+              const marker = /(?:lütfen\s+)?telefonunuzu\s+yan\s+çevirin|rotate\s+(?:your\s+)?(?:phone|device)|turn\s+(?:your\s+)?(?:phone|device)\s+sideways/i;
               let busy = false;
               function scan(doc) {
                 const root = doc.body;
