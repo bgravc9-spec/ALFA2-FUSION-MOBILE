@@ -107,38 +107,89 @@ class MainActivity : Activity() {
                 }
             }
         }
-        // Install before loading game: orientation checks often execute before onPageFinished.
+        // The game's rotate-phone prompt is a DOM overlay in some versions.
+        // Set landscape values before scripts, and remove only that blocking overlay.
         val landscapeShim = """
             (function () {
-              const nativeMatch = window.matchMedia.bind(window);
-              const originalWidth = Math.max(screen.width, screen.height);
-              const originalHeight = Math.min(screen.width, screen.height);
-              const fakeOrientation = {
+              if (window.__hunterPortraitPatch) return;
+              window.__hunterPortraitPatch = true;
+              const longSide = Math.max(screen.width, screen.height);
+              const shortSide = Math.min(screen.width, screen.height);
+              const orientation = {
                 type: 'landscape-primary', angle: 90,
                 lock: function(){ return Promise.resolve(); },
                 unlock: function(){},
                 addEventListener: function(){},
                 removeEventListener: function(){}
               };
-              function override(obj, prop, getter) {
-                try { Object.defineProperty(obj, prop, { configurable: true, get: getter }); } catch(e) {}
-              }
-              override(screen, 'orientation', () => fakeOrientation);
-              override(screen, 'width', () => originalWidth);
-              override(screen, 'height', () => originalHeight);
-              override(window, 'orientation', () => 90);
-              const oldMatch = window.matchMedia.bind(window);
-              window.matchMedia = function(q) {
-                if (/orientation\s*:\s*portrait/i.test(q)) {
-                  return {matches:false, media:q, addListener:function(){},removeListener:function(){},
-                    addEventListener:function(){},removeEventListener:function(){}};
-                }
-                if (/orientation\s*:\s*landscape/i.test(q)) {
-                  return {matches:true, media:q, addListener:function(){},removeListener:function(){},
-                    addEventListener:function(){},removeEventListener:function(){}};
-                }
-                return oldMatch(q);
+              const override = (obj, key, getter) => {
+                try { Object.defineProperty(obj, key, {configurable:true, get:getter}); } catch(e){}
               };
+              override(screen, 'orientation', () => orientation);
+              override(screen, 'width', () => longSide);
+              override(screen, 'height', () => shortSide);
+              override(window, 'orientation', () => 90);
+              const realMatch = window.matchMedia.bind(window);
+              window.matchMedia = function(query) {
+                const portrait = /orientation\\s*:\\s*portrait/i.test(query);
+                const landscape = /orientation\\s*:\\s*landscape/i.test(query);
+                if (!portrait && !landscape) return realMatch(query);
+                const target = realMatch(query);
+                return new Proxy(target, {get(obj, key) {
+                  if (key === 'matches') return landscape;
+                  if (key === 'addListener' || key === 'removeListener' ||
+                      key === 'addEventListener' || key === 'removeEventListener')
+                    return function(){};
+                  const v = obj[key];
+                  return typeof v === 'function' ? v.bind(obj) : v;
+                }});
+              };
+              const marker = /(?:lütfen\\s+)?telefonunuzu\\s+yan\\s+çevirin|rotate\\s+(?:your\\s+)?(?:phone|device)|turn\\s+(?:your\\s+)?(?:phone|device)\\s+sideways/i;
+              let busy = false;
+              function scan(doc) {
+                const root = doc.body;
+                if (!root) return;
+                const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                const nodes = [];
+                while (walker.nextNode()) {
+                  const node = walker.currentNode;
+                  const value = (node.nodeValue || '').trim();
+                  if (value && value.length < 180 && marker.test(value)) nodes.push(node);
+                }
+                nodes.forEach(node => {
+                  let child = node.parentElement;
+                  if (!child) return;
+                  let candidate = child;
+                  for (let depth = 0; depth < 7 && candidate && candidate !== root; depth++) {
+                    const css = getComputedStyle(candidate);
+                    const box = candidate.getBoundingClientRect();
+                    const isOverlay = (css.position === 'fixed' || css.position === 'absolute' ||
+                        Number(css.zIndex) >= 9) &&
+                        box.width >= innerWidth * 0.65 &&
+                        box.height >= innerHeight * 0.65;
+                    if (isOverlay) { child = candidate; break; }
+                    candidate = candidate.parentElement;
+                  }
+                  if (child !== root && child !== doc.documentElement) {
+                    child.style.setProperty('display', 'none', 'important');
+                    child.style.setProperty('pointer-events', 'none', 'important');
+                  }
+                });
+                for (const el of root.querySelectorAll('*')) {
+                  if (el.shadowRoot) scan({body:el.shadowRoot, createTreeWalker: doc.createTreeWalker.bind(doc),
+                    documentElement: doc.documentElement});
+                }
+              }
+              function schedule() {
+                if (busy) return;
+                busy = true;
+                setTimeout(() => { busy = false; try { scan(document); } catch(e){} }, 100);
+              }
+              new MutationObserver(schedule).observe(document, {subtree:true, childList:true, characterData:true});
+              document.addEventListener('DOMContentLoaded', schedule);
+              window.addEventListener('load', schedule);
+              setInterval(schedule, 1200);
+              schedule();
             })();
         """.trimIndent()
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -155,7 +206,7 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         val names = arrayOf("Oyuna dön", "Tam ekran doldur (büyük)", "Oranı koru (küçük)", "Sayfayı yenile", "Oyun adresini değiştir", "Çıkış")
-        AlertDialog.Builder(this).setTitle("Hunter Dikey 1.1").setItems(names) { dialog, which ->
+        AlertDialog.Builder(this).setTitle("Hunter Dikey 1.3").setItems(names) { dialog, which ->
             when (which) {
                 0 -> dialog.dismiss()
                 1, 2 -> {
