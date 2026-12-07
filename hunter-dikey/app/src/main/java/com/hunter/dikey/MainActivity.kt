@@ -14,6 +14,8 @@ import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -104,6 +106,43 @@ class MainActivity : Activity() {
                     view.evaluateJavascript(js, null)
                 }
             }
+        }
+        // Install before loading game: orientation checks often execute before onPageFinished.
+        val landscapeShim = """
+            (function () {
+              const nativeMatch = window.matchMedia.bind(window);
+              const originalWidth = Math.max(screen.width, screen.height);
+              const originalHeight = Math.min(screen.width, screen.height);
+              const fakeOrientation = {
+                type: 'landscape-primary', angle: 90,
+                lock: function(){ return Promise.resolve(); },
+                unlock: function(){},
+                addEventListener: function(){},
+                removeEventListener: function(){}
+              };
+              function override(obj, prop, getter) {
+                try { Object.defineProperty(obj, prop, { configurable: true, get: getter }); } catch(e) {}
+              }
+              override(screen, 'orientation', () => fakeOrientation);
+              override(screen, 'width', () => originalWidth);
+              override(screen, 'height', () => originalHeight);
+              override(window, 'orientation', () => 90);
+              const oldMatch = window.matchMedia.bind(window);
+              window.matchMedia = function(q) {
+                if (/orientation\\s*:\\s*portrait/i.test(q)) {
+                  return {matches:false, media:q, addListener:function(){},removeListener:function(){},
+                    addEventListener:function(){},removeEventListener:function(){}};
+                }
+                if (/orientation\\s*:\\s*landscape/i.test(q)) {
+                  return {matches:true, media:q, addListener:function(){},removeListener:function(){},
+                    addEventListener:function(){},removeEventListener:function(){}};
+                }
+                return oldMatch(q);
+              };
+            })();
+        """.trimIndent()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(browser, landscapeShim, setOf("*"))
         }
         root.addView(browser, FrameLayout.LayoutParams(1, 1))
         setContentView(root)
